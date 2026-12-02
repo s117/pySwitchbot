@@ -4,7 +4,7 @@ import pytest
 from bleak.backends.device import BLEDevice
 
 from switchbot import SwitchBotAdvertisement, SwitchbotModel
-from switchbot.devices import base_cover, blind_tilt
+from switchbot.devices import base_cover
 
 from .test_adv_parser import generate_ble_device
 
@@ -56,7 +56,9 @@ async def test_send_multiple_commands():
     )
     base_cover_device._send_command = AsyncMock()
     base_cover_device._check_command_result = Mock(return_value=True)
-    await base_cover_device._send_multiple_commands(blind_tilt.OPEN_KEYS)
+    await base_cover_device._send_multiple_commands(
+        ["570f4501010132", "570f450105ff32"]
+    )
     assert base_cover_device._send_command.await_count == 2
 
 

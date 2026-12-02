@@ -1510,8 +1510,12 @@ class SwitchbotSequenceDevice(SwitchbotDevice):
             current_state,
             new_state,
         )
-        if current_state != new_state:
+        if current_state != new_state and self._should_update_on_sequence_change():
             create_background_task(self.update())
+
+    def _should_update_on_sequence_change(self) -> bool:
+        """Return whether a sequence number change should trigger update()."""
+        return True
 
 
 async def fetch_cloud_devices(
