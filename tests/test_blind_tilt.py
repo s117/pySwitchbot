@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from bleak.backends.device import BLEDevice
@@ -8,6 +8,17 @@ from switchbot.devices import blind_tilt
 from switchbot.devices.base_cover import COVER_EXT_SUM_KEY
 
 from .test_adv_parser import generate_ble_device
+
+
+def basic_info_reply(motion: int = 0) -> bytes:
+    """Return a 5702 reply; motion sets the moving bits of byte 5."""
+    return bytes([1, 100, 23, 2, 0xC0, 0x0C | motion, 0x21, 0])
+
+
+def position_reply(tilt: int, status: int = 0) -> bytes:
+    """Return a POSITION_KEY reply: run status in byte 1, tilt in byte 6."""
+    # Byte 7 is the move target on devices; 0x7F keeps it distinct from tilt.
+    return bytes([1, status, 0, 0xC1, 0, 0xC1, tilt, 0x7F])
 
 
 def create_device_for_command_testing(
@@ -117,6 +128,7 @@ async def test_get_basic_info_returns_none_when_no_data():
 async def test_get_basic_info(reverse_mode, data, result):
     blind_device = create_device_for_command_testing(reverse_mode=reverse_mode)
     blind_device._get_basic_info = AsyncMock(return_value=data)
+    blind_device._send_command = AsyncMock(return_value=position_reply(50))
 
     info = await blind_device.get_basic_info()
     assert info["battery"] == result[0]
@@ -238,3 +250,83 @@ def test_device_passive_closing_then_stop(reverse_mode):
 
     assert curtain_device.is_opening() is False
     assert curtain_device.is_closing() is False
+
+
+def test_position_key_matches_device_protocol():
+    """Pin the position query to the bytes verified on firmware 2.3 blinds."""
+    assert blind_tilt.POSITION_KEY == "570f460100"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reverse_mode", "tilt"), [(False, 40), (True, 60)])
+async def test_get_basic_info_tilt_from_position_query(reverse_mode, tilt):
+    blind_device = create_device_for_command_testing(reverse_mode=reverse_mode)
+    blind_device._get_basic_info = AsyncMock(return_value=basic_info_reply())
+    blind_device._send_command = AsyncMock(return_value=position_reply(40))
+
+    info = await blind_device.get_basic_info()
+
+    blind_device._send_command.assert_awaited_once_with(blind_tilt.POSITION_KEY)
+    assert info["tilt"] == tilt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [None, b"\x07", b"\x01\x00"])
+async def test_get_basic_info_keeps_advertised_tilt_without_position(reply):
+    blind_device = create_device_for_command_testing(position=40)
+    blind_device._get_basic_info = AsyncMock(return_value=basic_info_reply())
+    blind_device._send_command = AsyncMock(return_value=reply)
+
+    info = await blind_device.get_basic_info()
+    assert info["tilt"] is None
+
+    blind_device._update_parsed_data(info)
+    assert blind_device.get_position() == 40
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reverse_mode", "reply", "cached", "up"),
+    [
+        (False, position_reply(60, status=1), 40, True),
+        (False, position_reply(40, status=1), 60, False),
+        (True, position_reply(40, status=1), 60, True),
+        (False, None, 60, True),
+        (True, None, 60, True),
+    ],
+)
+async def test_get_basic_info_closing_direction(reverse_mode, reply, cached, up):
+    """Without a position reply, the cached get_position() value is used."""
+    blind_device = create_device_for_command_testing(
+        position=cached, reverse_mode=reverse_mode
+    )
+    blind_device._get_basic_info = AsyncMock(return_value=basic_info_reply(motion=0b01))
+    blind_device._send_command = AsyncMock(return_value=reply)
+
+    info = await blind_device.get_basic_info()
+
+    assert info["motionDirection"]["closing"] is True
+    assert info["motionDirection"]["up"] is up
+    assert info["motionDirection"]["down"] is not up
+
+
+def _sequence_advertisement(ble_device, in_motion, sequence_number):
+    adv = make_advertisement_data(ble_device, in_motion, 50)
+    adv.data["data"]["sequence_number"] = sequence_number
+    return adv
+
+
+@pytest.mark.parametrize(("in_motion", "updates"), [(True, 0), (False, 1)])
+def test_sequence_change_update_skipped_while_moving(in_motion, updates):
+    ble_device = generate_ble_device("aa:bb:cc:dd:ee:ff", "any")
+    blind_device = blind_tilt.SwitchbotBlindTilt(ble_device)
+    blind_device.update = MagicMock()
+    with patch("switchbot.devices.device.create_background_task") as mock_task:
+        blind_device.update_from_advertisement(
+            _sequence_advertisement(ble_device, False, 1)
+        )
+        mock_task.reset_mock()
+        blind_device.update_from_advertisement(
+            _sequence_advertisement(ble_device, in_motion, 2)
+        )
+    assert mock_task.call_count == updates
