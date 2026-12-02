@@ -29,6 +29,9 @@ CLOSE_UP_KEYS = [
     f"{REQ_HEADER}{COVER_COMMAND}010164",
     f"{REQ_HEADER}{COVER_COMMAND}05ff64",
 ]
+# Byte 6 of the 5702 basic info is not the tilt; this returns the run state
+# in byte 1 and the tilt in byte 6.
+POSITION_KEY = f"{REQ_HEADER}460100"
 
 
 class SwitchbotBlindTilt(SwitchbotBaseCover, SwitchbotSequenceDevice):
@@ -46,6 +49,15 @@ class SwitchbotBlindTilt(SwitchbotBaseCover, SwitchbotSequenceDevice):
         """Switchbot Blind Tilt/woBlindTilt constructor."""
         self._reverse: bool = kwargs.pop("reverse_mode", False)
         super().__init__(self._reverse, *args, **kwargs)
+
+    def _flip(self, tilt: int) -> int:
+        """Convert tilt between device scale and reverse_mode scale."""
+        return (100 - tilt) if self._reverse else tilt
+
+    def _should_update_on_sequence_change(self) -> bool:
+        # Connecting while the blind moves competes with the app and other
+        # clients; the advertisement after the move triggers the update.
+        return not self._get_adv_value("inMotion")
 
     def _set_parsed_data(
         self, advertisement: SwitchBotAdvertisement, data: dict[str, Any]
@@ -112,7 +124,10 @@ class SwitchbotBlindTilt(SwitchbotBaseCover, SwitchbotSequenceDevice):
         if not (_data := await self._get_basic_info()):
             return None
 
-        _tilt = max(min(_data[6], 100), 0)
+        _tilt: int | None = None
+        _position = await self._send_command(POSITION_KEY)
+        if _position and len(_position) >= 7 and _position[0] == 1:
+            _tilt = max(min(_position[6], 100), 0)
         _moving = bool(_data[5] & 0b00000011)
         if _moving:
             _opening = bool(_data[5] & 0b00000010)
@@ -121,7 +136,10 @@ class SwitchbotBlindTilt(SwitchbotBaseCover, SwitchbotSequenceDevice):
                 _flag = bool(_data[5] & 0b00000001)
                 _up = _flag if self._reverse else not _flag
             else:
-                _up = _tilt < 50 if self._reverse else _tilt > 50
+                _ref = _tilt
+                if _ref is None and (_cached := self.get_position()) is not None:
+                    _ref = self._flip(_cached)
+                _up = _ref is not None and (_ref < 50 if self._reverse else _ref > 50)
 
         return {
             "battery": _data[1],
@@ -138,7 +156,7 @@ class SwitchbotBlindTilt(SwitchbotBaseCover, SwitchbotSequenceDevice):
                 "up": _moving and _up,
                 "down": _moving and not _up,
             },
-            "tilt": (100 - _tilt) if self._reverse else _tilt,
+            "tilt": None if _tilt is None else self._flip(_tilt),
             "timers": _data[7],
         }
 
